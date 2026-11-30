@@ -19,9 +19,11 @@
 2. [End-to-End System Architecture](#-end-to-end-system-architecture)
 3. [Monorepo Workspace & Package Structure](#-monorepo-workspace--package-structure)
 4. [Technology Stack & Architectural Rationale](#-technology-stack--architectural-rationale)
-5. [Local Development & Environment Setup](#-local-development--environment-setup)
-6. [Available Commands & Scripts](#-available-commands--scripts)
-7. [Deployment Architecture](#-deployment-architecture)
+5. [Real-Time WebSocket Protocol & Wire Specification](#-real-time-websocket-protocol--wire-specification)
+6. [Asynchronous Redis Task Queue & Worker Pipeline](#-asynchronous-redis-task-queue--worker-pipeline)
+7. [Local Development & Environment Setup](#-local-development--environment-setup)
+8. [Available Commands & Scripts](#-available-commands--scripts)
+9. [Deployment Architecture](#-deployment-architecture)
 
 ---
 
@@ -158,6 +160,203 @@ sketch-flow/
 | **Queue / Cache** | **Redis (ioredis)** | High-throughput in-memory queue buffer (`LPUSH`/`RPOP`) that decouples WebSocket broadcasting from SQL disk I/O. |
 | **Database & ORM** | **PostgreSQL + Drizzle ORM** | ACID-compliant relational storage with relational JSONB support for dynamic shape attributes; Drizzle provides type-safe zero-overhead queries. |
 | **Validation** | **Zod** | Runtime schema validation shared across frontend forms, REST endpoints, and WebSocket message parsers. |
+
+---
+
+## ⚡ Real-Time WebSocket Protocol & Wire Specification
+
+The real-time layer operates over raw WebSockets (`ws://localhost:8080`) built on Bun's high-efficiency network socket implementation.
+
+### Connection Handshake & Authentication
+
+Unlike REST APIs that pass credentials via `Authorization: Bearer <token>` or cookies, WebSocket connection upgrades pass the authentication token via the connection URL query parameters:
+
+```
+ws://localhost:8080?token=<JWT_TOKEN>
+```
+
+#### Handshake Lifecycle:
+1. Client initiates HTTP `GET /?token=...` with `Upgrade: websocket`.
+2. The WebSocket server intercepts the connection in `wss.on('connection')`.
+3. If no `token` is present or `jwt.verify(token, JWT_SECRET)` fails, the socket immediately closes with `ws.close()`.
+4. Upon successful verification, the authenticated client is enrolled into the active in-memory connection registry:
+   ```typescript
+   interface User {
+     ws: WebSocket;
+     rooms: string[];
+     userId: string;
+   }
+   const users: User[] = [];
+   ```
+
+### Client-to-Server & Server-to-Client Wire Payloads
+
+All WebSocket payloads are structured as strict JSON strings conforming to the following contracts:
+
+#### 1. Join Room (`join_room`)
+Enrolls the current socket connection into a specific canvas whiteboard room.
+```json
+// Client -> Server
+{
+  "type": "join_room",
+  "roomId": "12"
+}
+
+// Server -> Client (System Ack)
+{
+  "type": "system",
+  "message": "User joined room"
+}
+```
+
+#### 2. Leave Room (`leave_room`)
+Unsubscribes the socket from broadcasting events for that room.
+```json
+// Client -> Server
+{
+  "type": "leave_room",
+  "roomId": "12"
+}
+```
+
+#### 3. Draw / Move / Delete Shapes (`shapes`)
+Broadcasts vector geometry mutations to all active peers in the room and triggers asynchronous persistence.
+
+* **Shape Creation (Rectangle, Circle, Arrow, Text, Pencil):**
+```json
+// Client -> Server
+{
+  "type": "shapes",
+  "roomId": "12",
+  "message": "{\"shape\":{\"id\":\"7c9e6679-7425-40de-944b-e07fc1f90ae7\",\"type\":\"rectangle\",\"x\":150,\"y\":200,\"width\":180,\"height\":90,\"strokeColor\":\"#3b82f6\",\"strokeWidth\":2}}"
+}
+
+// Server -> Peers in room (excluding sender)
+{
+  "type": "shapes",
+  "roomId": 12,
+  "message": "{\"shape\":{\"id\":\"7c9e6679-7425-40de-944b-e07fc1f90ae7\",\"type\":\"rectangle\",\"x\":150,\"y\":200,\"width\":180,\"height\":90,\"strokeColor\":\"#3b82f6\",\"strokeWidth\":2}}"
+}
+```
+
+* **Shape Update / Drag Translation:**
+```json
+{
+  "type": "shapes",
+  "roomId": "12",
+  "message": "{\"action\":\"update\",\"shape\":{\"id\":\"7c9e6679...\",\"type\":\"rectangle\",\"x\":220,\"y\":280,\"width\":180,\"height\":90}}"
+}
+```
+
+* **Shape Deletion (Eraser Tool):**
+```json
+{
+  "type": "shapes",
+  "roomId": "12",
+  "message": "{\"action\":\"delete\",\"shape\":{\"id\":\"7c9e6679...\"}}"
+}
+```
+
+#### 4. Clear Canvas (`canvas_cleared`)
+Clears all active shapes on the whiteboard for all participants.
+```json
+{
+  "type": "canvas_cleared",
+  "canvasId": "12"
+}
+```
+
+#### 5. Real-Time Room Chat (`chat`)
+Sends ephemeral messages between room collaborators.
+```json
+{
+  "type": "chat",
+  "roomId": 12,
+  "message": "Can everyone see the updated system flow?"
+}
+```
+
+---
+
+## 📬 Asynchronous Redis Task Queue & Worker Pipeline
+
+### The Problem: Why Decouple Real-Time from Database I/O?
+
+In collaborative whiteboards, a user drawing a freehand pencil line or dragging a shape emits **30 to 60 events per second**. If the WebSocket server attempted to synchronously write every shape event to PostgreSQL:
+1. **Connection Exhaustion:** PostgreSQL connection pools would quickly saturate (Max 100–200 connections).
+2. **High Latency Jitter:** A single slow SQL query or disk I/O lock would freeze peer broadcasting, resulting in perceptible canvas lag.
+3. **Database Write Amplification:** 20 users drawing simultaneously would produce 1,200 database writes per second.
+
+### The Solution: Event-Driven Redis Decoupling
+
+Sketch Flow solves this using a **Producer-Consumer Pipeline**:
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor UserA as Client A (Drawer)
+    participant WS as WebSocket Gateway (:8080)
+    actor UserB as Client B (Peer)
+    participant Redis as Redis FIFO Queue (chat)
+    participant Worker as Background Worker
+    participant PG as PostgreSQL (Drizzle ORM)
+
+    UserA->>WS: Send Shape Payload (type: "shapes")
+    par Instant Peer Relay
+        WS->>UserB: Broadcast Shape (<10ms)
+    and Async Queue Ingestion
+        WS->>Redis: LPUSH chat (JSON payload)
+    end
+    Note over WS: WebSocket turn complete.<br/>Zero database waiting!
+    
+    loop Blocking Consumer Dequeue
+        Worker->>Redis: BRPOP chat (timeout: 0)
+        Redis-->>Worker: Dequeue Job Payload
+        alt action == "delete"
+            Worker->>PG: db.delete(shapes).where(eq(id))
+        else action == "update"
+            Worker->>PG: db.update(shapes).set({data}).where(eq(id))
+        else default (create)
+            Worker->>PG: db.insert(shapes).values({...})
+        end
+        PG-->>Worker: Commit Success
+    end
+```
+
+### Worker Implementation Details (`apps/worker/index.ts`)
+
+* **Blocking Queue Primitive:** Uses Redis `BRPOP` (`queue.popMessage()`), allowing the worker process to sleep efficiently with zero CPU utilization when idle, waking up instantaneously the microsecond a new task is pushed.
+* **Granular Action Handlers:**
+  ```typescript
+  switch (job.type) {
+    case "shapes":
+      const payload = JSON.parse(job.shape);
+      const shape = payload.shape;
+      
+      if (job.action === "delete") {
+        await db.delete(shapes).where(eq(shapes.id, shape.id));
+      } else if (job.action === "update") {
+        await db.update(shapes).set({ data: shape }).where(eq(shapes.id, shape.id));
+      } else {
+        await db.insert(shapes).values({
+          id: shape.id,
+          canvasId: parseInt(job.roomId),
+          userId: job.userId,
+          type: shape.type,
+          data: shape
+        });
+      }
+      break;
+    case "chat":
+      await db.insert(chat).values({
+        message: job.message,
+        roomId: parseInt(job.roomId),
+        userId: job.userId
+      });
+      break;
+  }
+  ```
+* **Fault Isolation:** Database write failures or schema exceptions inside the worker are caught in a `try/catch` block without crashing the worker process or affecting WebSocket connectivity.
 
 ---
 
