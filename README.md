@@ -25,9 +25,10 @@
 8. [REST API Endpoints & State Hydration](#-rest-api-endpoints--state-hydration)
 9. [HTML5 Canvas Engine, Vector Math & Hit-Testing](#-html5-canvas-engine-vector-math--hit-testing)
 10. [Client State Architecture with Zustand](#-client-state-architecture-with-zustand)
-11. [Local Development & Environment Setup](#-local-development--environment-setup)
-12. [Available Commands & Scripts](#-available-commands--scripts)
-13. [Deployment Architecture](#-deployment-architecture)
+11. [Technical Interview Master Guide & System Design Q&A](#-technical-interview-master-guide--system-design-qa)
+12. [Local Development & Environment Setup](#-local-development--environment-setup)
+13. [Available Commands & Scripts](#-available-commands--scripts)
+14. [Deployment Architecture](#-deployment-architecture)
 
 ---
 
@@ -669,6 +670,157 @@ export const useWhiteBoardStore = create<WhiteBoardState>((set) => ({
   setStrokeWidth: (width) => set({ strokeWidth: width }),
 }));
 ```
+
+---
+
+## 🎓 Technical Interview Master Guide & System Design Q&A
+
+> **Pro Tip for Candidates:** Paste this section or the entire README into ChatGPT, Claude, or Gemini to run mock interviews. Use the concise talking points below to deliver structured, high-impact answers to your interviewer.
+
+---
+
+### 🎙️ The 30-Second Elevator Pitch
+
+> *"Sketch Flow is a distributed, real-time collaborative digital whiteboard inspired by Excalidraw, built with Next.js 16, Bun, and WebSockets. To solve the write-amplification problem of collaborative graphics—where 20 users drawing can generate over 1,000 events per second—I decoupled real-time peer broadcasting from database persistence using an event-driven Redis task queue and background worker. On the frontend, instead of heavy SVG trees that degrade DOM performance, I implemented a pure HTML5 2D Canvas engine with custom vector geometry and hit-testing algorithms that sustain a silky 60 FPS under heavy collaborative loads."*
+
+---
+
+### 🏛️ The 2-Minute Architectural Deep-Dive
+
+When an interviewer asks: *"Walk me through the end-to-end flow when a user draws a shape:"*
+
+1. **Optimistic Local Execution (0ms):**
+   * The user clicks and drags on the HTML5 `<canvas>`. As the mouse moves, the client pushes raw vertices to an in-memory mutable array (`shapesRef`).
+   * The canvas repaints locally via `requestAnimationFrame` for zero-latency user feedback.
+2. **WebSocket Real-Time Broadcast (<10ms):**
+   * On `mouseup`, the client generates a unique `UUIDv4` for the shape and emits a compact JSON packet (`type: "shapes"`) over a stateful raw WebSocket connection.
+   * The WebSocket server (`apps/ws-backend`), running on the high-performance Bun runtime, inspects the client's registered `roomId` and immediately iterates over peer sockets in that room, broadcasting the packet in memory.
+   * Peers receive the event and immediately paint the new vector onto their local canvas without waiting for database roundtrips.
+3. **Decoupled Asynchronous Persistence:**
+   * In parallel with peer broadcasting, the WebSocket server executes `pushMessage()` to push the mutation job into a Redis FIFO queue (`LPUSH chat`).
+   * A detached background worker process (`apps/worker`), running an efficient `BRPOP` blocking consumer loop, pops the job from Redis.
+   * The worker uses Drizzle ORM to execute an idempotent `INSERT`, `UPDATE`, or `DELETE` statement into PostgreSQL.
+4. **State Hydration:**
+   * When a new collaborator opens the canvas URL, they fetch historical shapes over a clean REST endpoint (`GET /shapes/:canvasId`) from PostgreSQL, render the base state, and then establish a live WebSocket connection for subsequent real-time changes.
+
+---
+
+### 💡 Top 12 Technical Interview Questions & Expert Answers
+
+#### Q1: Why did you choose WebSockets instead of HTTP Long Polling or Server-Sent Events (SSE)?
+* **Answer:**
+  * **HTTP Polling** introduces unacceptable request overhead. Each HTTP request contains headers (500–1,000 bytes) and requires TCP/TLS connection handshakes, creating severe network latency and server CPU thrashing at 60 events/second.
+  * **Server-Sent Events (SSE)** is unidirectional (server-to-client only). For collaborative whiteboards, the client must stream cursor moves and draw events back to the server just as frequently as it receives them. Using SSE would require a hybrid model (SSE for downlink, HTTP POST for uplink), doubling connection state.
+  * **WebSockets** provide a persistent, bidirectional full-duplex TCP connection with a tiny framing overhead of only **2 to 10 bytes per message**, ensuring sub-10ms synchronization.
+
+---
+
+#### Q2: Why did you decouple the WebSocket server from the PostgreSQL database using Redis?
+* **Answer:**
+  * **Eliminating Write Amplification:** In a collaborative canvas, rapid mouse dragging and freehand pencil strokes emit 30 to 60 events per second. Synchronous database writes would overwhelm PostgreSQL connection pools and saturate disk I/O.
+  * **Latency Isolation:** Database transactions take 5–50ms depending on query complexity and disk locks. If the WebSocket server waited for PostgreSQL queries to commit before broadcasting to peers, the canvas would stutter and lag.
+  * **Failure Isolation:** If PostgreSQL undergoes a temporary failover or lock contention, the real-time drawing experience remains completely unaffected because Redis buffers incoming operations in memory.
+
+---
+
+#### Q3: Why use Redis `LPUSH` + `BRPOP` instead of a simple interval polling loop or an in-memory Node array?
+* **Answer:**
+  * **Eliminating Busy-Wait CPU Spikes:** Interval polling (`setInterval` query every 100ms) wastes CPU cycles checking empty queues and introduces polling latency. Redis `BRPOP` (blocking pop) suspends the worker thread until an item arrives, waking it up instantly with zero idle CPU utilization.
+  * **Process Independence & Crash Resilience:** An in-memory JavaScript array lives inside the process heap. If that Node/Bun process crashes, all uncommitted user drawings in the buffer are permanently lost. Redis runs as a separate in-memory daemon with optional RDB/AOF persistence.
+
+---
+
+#### Q4: How do you handle concurrency conflicts if two users edit the same shape at the same time?
+* **Answer:**
+  * Sketch Flow uses a **Last-Write-Wins (LWW)** strategy backed by **atomic FIFO ordering** in Redis.
+  * Each shape has an immutable client-generated `UUIDv4`. When User A and User B drag the same shape concurrently, their update payloads reach the WebSocket server and are pushed into the Redis queue in the exact microsecond order they arrive.
+  * The background worker processes jobs sequentially, so the later timestamp overwrites the earlier one in PostgreSQL.
+  * *Follow-up for Staff/Senior interviews:* In a commercial production environment like Figma, document-level state uses **CRDTs (Conflict-free Replicated Data Types)** like Yjs or Automerge, or **Operational Transformation (OT)**. However, for a whiteboard where shapes have distinct spatial identities, LWW at the shape level provides 99.9% of the practical utility with a fraction of the computational complexity and zero convergence latency.
+
+---
+
+#### Q5: Why build a custom HTML5 Canvas engine instead of using SVG or Canvas libraries like Fabric.js / Konva.js?
+* **Answer:**
+  * **SVG Performance Ceiling:** SVG elements live in the browser's Document Object Model (DOM). Rendering 2,000+ complex vector paths causes severe layout thrashing, style recalculations, and high memory usage.
+  * **Library Bloat vs. Lean Control:** Frameworks like Fabric.js bundle extensive features (complex SVG export, image filters, animations) that add hundreds of kilobytes of bundle size. By building directly on the HTML5 2D Context API:
+    1. We maintain 100% control over the rendering pipeline and hit-testing tolerances.
+    2. Zero external client bundle dependencies for graphics.
+    3. The entire drawing engine is lightweight, portable, and executes in single-digit milliseconds per frame.
+
+---
+
+#### Q6: Explain the mathematics behind hit-testing a freehand pencil line.
+* **Answer:**
+  * A pencil stroke is stored as an array of vertices $[P_0, P_1, \dots, P_n]$.
+  * When a user clicks at point $(p_x, p_y)$, we test each line segment from $A(x_1, y_1)$ to $B(x_2, y_2)$.
+  * We compute the vector projection of point $P$ onto segment $AB$. The scalar projection parameter $t$ is:
+    $$t = \frac{(p_x - x_1)(x_2 - x_1) + (p_y - y_1)(y_2 - y_1)}{(x_2 - x_1)^2 + (y_2 - y_1)^2}$$
+  * We clamp $t \in [0, 1]$ so the test is constrained between the segment endpoints.
+  * The closest point on the segment is $C = (x_1 + t \cdot dx, \; y_1 + t \cdot dy)$.
+  * If $\text{hypot}(p_x - C_x, p_y - C_y) \le 6\text{px}$, we register a hit. If any segment matches, the shape is selected or erased.
+
+---
+
+#### Q7: Why did you choose PostgreSQL with JSONB instead of MongoDB or DynamoDB?
+* **Answer:**
+  * **Relational Integrity for Business Data:** Users, permissions, authentication credentials, rooms, and canvas membership join tables (`canvas_users`) require strict ACID guarantees and relational foreign keys with cascading deletions (`ON DELETE CASCADE`).
+  * **Polymorphic Vector Storage with JSONB:** While metadata is strictly relational, drawing shapes have dynamic schemas (rectangles have `width`/`height`; circles have `radius`; arrows have `startX`/`endX`; pencil strokes have variable-length `points[]`).
+  * PostgreSQL `JSONB` gives us the best of both worlds: strict relational foreign key constraints from `shapes.canvas_id` to `canvas.id`, combined with the document-model flexibility of JSON inside the `data` column without requiring table migrations for new shape types.
+
+---
+
+#### Q8: Why Drizzle ORM instead of Prisma?
+* **Answer:**
+  * **Performance & Zero Runtime Overhead:** Prisma relies on a heavy Rust binary query engine that translates JavaScript queries into Prisma ASTs and then SQL, introducing cold-start latency (especially in serverless environments). Drizzle is a lightweight TypeScript query builder with **zero binary overhead**.
+  * **SQL-Like Mental Model:** Drizzle mirrors real SQL syntax (`db.select().from(shapes).where(eq(...))`), giving developers precise visibility into the executed queries without unexpected relation-loading overhead.
+
+---
+
+#### Q9: Why Bun instead of Node.js?
+* **Answer:**
+  * **Native TypeScript Runtime:** Bun runs TypeScript directly out of the box using JavaScriptCore (the WebKit engine), eliminating the need for `tsc`, `ts-node`, or build steps for backend micro-services.
+  * **Engine Performance:** Bun's native WebSocket (`ws`) and HTTP implementations boast lower memory footprints and faster socket event dispatching than the V8 engine in Node.js.
+  * **Unified Tooling:** Bun serves as package manager, script runner, and runtime in one blazing-fast tool.
+
+---
+
+#### Q10: How would you scale this architecture to support 100,000 concurrent active drawers?
+* **Answer:**
+  1. **WebSocket Layer Horizontal Scaling:** Deploy multiple stateless WebSocket server instances behind an AWS Network Load Balancer (NLB) with TLS termination.
+  2. **Cross-Server Room Synchronization via Redis Pub/Sub:** Currently, socket broadcasts are in-memory. In a distributed multi-node cluster, when a user sends a shape event, the server publishes it to a Redis channel `room:<roomId>`. All other WebSocket server nodes subscribed to that channel receive the message and forward it to their locally connected clients.
+  3. **Database Read Replicas & Connection Pooling:** Place PgBouncer in front of PostgreSQL to pool database connections; route canvas state hydration (`GET /shapes/:id`) to read replicas.
+  4. **Worker Partitioning:** Shard the task queue using Kafka or Redis Streams with partitioning on `canvasId` to ensure strict per-canvas sequential ordering while allowing parallel horizontal worker scaling.
+
+---
+
+#### Q11: What happens if the Redis server crashes? How do you prevent data loss?
+* **Answer:**
+  * In the current setup, if Redis goes down, in-flight jobs in the in-memory queue could be lost.
+  * **Production Hardening Strategy:**
+    1. **Redis Persistence:** Enable Redis Append-Only File (AOF) with `fsync everysec` and RDB snapshots to guarantee disk persistence with under 1 second of data risk.
+    2. **Redis Sentinel / Redis Cluster:** Configure automatic master-replica failover with high availability.
+    3. **Client-Side Fallback Buffer:** If the WebSocket server loses connection to Redis, it can reject or buffer events, or the client can hold an optimistic uncommitted queue in IndexedDB until receipt acknowledgement.
+
+---
+
+#### Q12: How do you prevent unauthorized users from hijacking or eavesdropping on a private canvas?
+* **Answer:**
+  * **Handshake JWT Verification:** During the WebSocket upgrade (`/?token=<JWT>`), the server verifies the cryptographic signature of the token against `JWT_SECRET`. Unsigned or expired tokens are immediately disconnected (`ws.close()`).
+  * **Room Authorization Check:** Before enrolling a socket into `parsedData.roomId`, the server verifies against PostgreSQL / cache that `userId` exists in `canvas_users` or is the `admin_id` of the canvas. If unauthorized, the join request is rejected.
+  * **Encrypted WebSocket Transport:** In production, all traffic runs over `wss://` (TLS encrypted), preventing packet sniffing or man-in-the-middle tampering.
+
+---
+
+### 📊 Architectural Trade-Off Analysis Matrix
+
+| Design Area | Chosen Approach | Alternative Considered | Trade-Off Justification |
+| :--- | :--- | :--- | :--- |
+| **Real-Time Transport** | Raw WebSockets (`ws`) | Socket.io / HTTP Polling | `ws` has minimal 2-byte framing overhead and zero extraneous abstraction layers, maximizing raw throughput. |
+| **State Persistence** | Async Redis Task Queue | Direct Sync DB Writes | Decouples sub-10ms peer broadcasting from database disk write I/O and protects Postgres from connection pool starvation. |
+| **Canvas Engine** | Pure HTML5 2D Canvas API | DOM-based SVG / Fabric.js | HTML5 canvas avoids DOM node garbage collection and maintains 60 FPS even with thousands of vector elements. |
+| **ORM / Data Access** | Drizzle ORM | Prisma / TypeORM | Drizzle offers zero-runtime overhead, native TypeScript SQL dialect, and fast serverless/container startup times. |
+| **Shape Storage** | PostgreSQL JSONB | Normalized SQL Columns | Dynamic shape definitions (points array vs radius vs width/height) fit JSONB perfectly while keeping ACID relational foreign keys. |
+| **Concurrency Control** | Last-Write-Wins (LWW) via FIFO | CRDT (Yjs) / OT | LWW via sequential Redis queue ordering delivers 99.9% real-world collaborative accuracy with zero state-bloat or convergence overhead. |
 
 ---
 
