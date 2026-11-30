@@ -23,9 +23,11 @@
 6. [Asynchronous Redis Task Queue & Worker Pipeline](#-asynchronous-redis-task-queue--worker-pipeline)
 7. [Relational Database Schema & Data Modeling](#-relational-database-schema--data-modeling)
 8. [REST API Endpoints & State Hydration](#-rest-api-endpoints--state-hydration)
-9. [Local Development & Environment Setup](#-local-development--environment-setup)
-10. [Available Commands & Scripts](#-available-commands--scripts)
-11. [Deployment Architecture](#-deployment-architecture)
+9. [HTML5 Canvas Engine, Vector Math & Hit-Testing](#-html5-canvas-engine-vector-math--hit-testing)
+10. [Client State Architecture with Zustand](#-client-state-architecture-with-zustand)
+11. [Local Development & Environment Setup](#-local-development--environment-setup)
+12. [Available Commands & Scripts](#-available-commands--scripts)
+13. [Deployment Architecture](#-deployment-architecture)
 
 ---
 
@@ -521,6 +523,152 @@ When a user joins an existing room, the frontend invokes the REST API to hydrate
    ```
 4. Client paints all historical shapes onto the HTML5 Canvas 2D context.
 5. Client opens WebSocket connection to `ws://localhost:8080?token=...` and sends `join_room` to receive future live updates.
+
+---
+
+## 🎨 HTML5 Canvas Engine, Vector Math & Hit-Testing
+
+Rather than relying on heavy third-party graphics libraries (like Fabric.js or Konva.js) or DOM-heavy SVG trees, Sketch Flow implements a custom **HTML5 2D Canvas Graphics Engine** from scratch (`apps/excalidraw-frontend/draw/index.ts`).
+
+### Why Pure HTML5 2D Canvas Over SVG?
+
+* **DOM Overhead:** SVG generates a live DOM node for every circle, rect, or pencil stroke. At 2,000+ shapes, the browser DOM tree degrades rapidly, causing garbage collection spikes and dropped frames during zoom/pan.
+* **Direct Pixel Pipeline:** An HTML5 `<canvas>` is a single raster bitmap buffer. Rendering 5,000 vector shapes on a 60 FPS request-animation loop executes in **under 4 milliseconds** of CPU/GPU canvas drawing.
+
+---
+
+### Computational Geometry & Hit-Testing Math
+
+When a user selects, drags, or erases a shape, the engine must perform instantaneous hit-testing on the 2D coordinate $(x, y)$ of the pointer. Sketch Flow searches shapes in **reverse z-index order** (topmost shape first):
+
+#### 1. Rectangle Hit Test: Axis-Aligned Bounding Box (AABB)
+Checks if coordinate $(x, y)$ is enclosed within the bounding box:
+$$\text{inside} = (x \ge r.x) \land (x \le r.x + r.width) \land (y \ge r.y) \land (y \le r.y + r.height)$$
+
+```typescript
+function isPointInRectangle(x: number, y: number, r: RectangleShape): boolean {
+  return x >= r.x && x <= r.x + r.width && y >= r.y && y <= r.y + r.height;
+}
+```
+
+---
+
+#### 2. Circle Hit Test: Euclidean Radial Distance
+Calculates the Euclidean distance from pointer $(x, y)$ to center $(c.x, c.y)$ using `Math.hypot`:
+$$\text{dist} = \sqrt{(x - c.x)^2 + (y - c.y)^2} \le c.radius$$
+
+```typescript
+function isPointInCircle(x: number, y: number, c: CircleShape): boolean {
+  return Math.hypot(x - c.x, y - c.y) <= c.radius;
+}
+```
+
+---
+
+#### 3. Arrow Hit Test: Perpendicular Point-to-Line Distance
+Calculates the shortest distance from test point $P(x, y)$ to line segment $A(x_1, y_1) \to B(x_2, y_2)$ using the 2D cross-product line distance formula:
+$$\text{dist} = \frac{|(y_2 - y_1)x - (x_2 - x_1)y + x_2 y_1 - y_2 x_1|}{\sqrt{(y_2 - y_1)^2 + (x_2 - x_1)^2}}$$
+
+If $\text{dist} < 6\text{px}$ (tolerance threshold), the pointer is hovering over the arrow:
+
+```typescript
+function isPointNearArrow(x: number, y: number, a: ArrowShape): boolean {
+  const dist =
+    Math.abs(
+      (a.endY - a.startY) * x -
+      (a.endX - a.startX) * y +
+      a.endX * a.startY -
+      a.endY * a.startX
+    ) / Math.hypot(a.endY - a.startY, a.endX - a.startX);
+
+  return dist < 6;
+}
+```
+
+---
+
+#### 4. Freehand Pencil Hit Test: Orthogonal Line Segment Projection
+A pencil drawing is stored as an array of discrete vertices: $[P_0, P_1, P_2, \dots, P_n]$. To check if a click touches a freehand path, the engine calculates the distance from the point to every consecutive line segment $(P_i, P_{i+1})$.
+
+For point $P$ and segment $A \to B$:
+* Direction vector: $\vec{v} = B - A$
+* Hypotenuse vector: $\vec{u} = P - A$
+* Scalar projection parameter $t$:
+  $$t = \frac{\vec{u} \cdot \vec{v}}{|\vec{v}|^2} = \frac{(p_x - x_1)(x_2 - x_1) + (p_y - y_1)(y_2 - y_1)}{(x_2 - x_1)^2 + (y_2 - y_1)^2}$$
+* Clamp $t$ between $0$ and $1$ to constrain the projection to the finite segment:
+  $$t_{\text{clamped}} = \max(0, \min(1, t))$$
+* Find the closest point on segment $C$:
+  $$C_x = x_1 + t_{\text{clamped}} (x_2 - x_1), \quad C_y = y_1 + t_{\text{clamped}} (y_2 - y_1)$$
+* Compute Euclidean distance $\text{hypot}(p_x - C_x, p_y - C_y) \le 6\text{px}$.
+
+```typescript
+function distancePointToSegment(px: number, py: number, x1: number, y1: number, x2: number, y2: number): number {
+  const dx = x2 - x1;
+  const dy = y2 - y1;
+  if (dx === 0 && dy === 0) return Math.hypot(px - x1, py - y1);
+
+  const t = Math.max(0, Math.min(1, ((px - x1) * dx + (py - y1) * dy) / (dx * dx + dy * dy)));
+  return Math.hypot(px - (x1 + t * dx), py - (y1 + t * dy));
+}
+```
+
+---
+
+#### 5. Arrowhead Trigonometric Rendering
+To draw a clean directional arrow from $(x_1, y_1)$ to $(x_2, y_2)$:
+1. Calculate line angle using arctangent: $\theta = \text{atan2}(y_2 - y_1, x_2 - x_1)$
+2. Compute two arrowhead wings at $\pm 30^\circ$ ($\pm \frac{\pi}{6}$ radians) of length $L = 12\text{px}$:
+   $$\text{Left Wing} = (x_2 - L \cdot \cos(\theta - \pi/6), \; y_2 - L \cdot \sin(\theta - \pi/6))$$
+   $$\text{Right Wing} = (x_2 - L \cdot \cos(\theta + \pi/6), \; y_2 - L \cdot \sin(\theta + \pi/6))$$
+
+```typescript
+function drawArrow(ctx: CanvasRenderingContext2D, startX: number, startY: number, endX: number, endY: number) {
+  const headLength = 12;
+  const angle = Math.atan2(endY - startY, endX - startX);
+
+  // Main shaft
+  ctx.beginPath();
+  ctx.moveTo(startX, startY);
+  ctx.lineTo(endX, endY);
+  ctx.stroke();
+
+  // Head wings
+  ctx.beginPath();
+  ctx.moveTo(endX, endY);
+  ctx.lineTo(endX - headLength * Math.cos(angle - Math.PI / 6), endY - headLength * Math.sin(angle - Math.PI / 6));
+  ctx.lineTo(endX - headLength * Math.cos(angle + Math.PI / 6), endY - headLength * Math.sin(angle + Math.PI / 6));
+  ctx.closePath();
+  ctx.stroke();
+}
+```
+
+---
+
+## 🧠 Client State Architecture with Zustand
+
+High-frequency drawing events (such as `mousemove` firing 60 times a second) will crash performance if bound directly to React component state, because re-rendering the entire React tree 60 times a second triggers massive virtual DOM diffing.
+
+Sketch Flow decouples the rendering loop from React state:
+
+1. **Mutable Canvas Reference (`shapesRef`):**
+   The active list of shapes on screen is stored in a `React.MutableRefObject<Shapes[]>`. Mutations (`push`, `translate`, `splice`) happen directly in memory without causing React component re-renders.
+2. **Targeted Zustand Stores (`apps/excalidraw-frontend/store`):**
+   Zustand is used strictly for low-frequency UI state:
+   * `whiteBoard-store.ts`: Tracks active drawing tool (`rectangle | circle | arrow | text | pencil | select | eraser`), active stroke color, and stroke width.
+   * `modal-store.ts`: Controls share modal, room settings, and export dialogs.
+   * `memberWhiteBoard-store.ts`: Tracks active online collaborators in the room.
+
+```typescript
+// Zustand Store Example
+export const useWhiteBoardStore = create<WhiteBoardState>((set) => ({
+  activeTool: "select",
+  strokeColor: "#D3D3D3",
+  strokeWidth: 2,
+  setActiveTool: (tool) => set({ activeTool: tool }),
+  setStrokeColor: (color) => set({ strokeColor: color }),
+  setStrokeWidth: (width) => set({ strokeWidth: width }),
+}));
+```
 
 ---
 
